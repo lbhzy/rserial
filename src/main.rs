@@ -375,48 +375,64 @@ fn run_session(
     });
 
     // Main thread: stdin -> serial, with Ctrl-A X to quit.
+    //
+    // We forward the raw bytes the terminal emulator produces, reading in
+    // chunks so that multi-byte escape sequences (e.g. an arrow key sends
+    // ESC [ A or ESC O A) stay together and are written to the serial port in a
+    // single, gap-free write. Splitting such a sequence across separate
+    // writes/flushes makes the remote pager (`less`, used by `apt search`)
+    // treat the lone ESC as a cancel key, which is why the arrow keys appeared
+    // to stop working.
     let mut stdin = std::io::stdin();
-    let mut byte = [0u8; 1];
+    let mut buf = [0u8; 1024];
     let mut pending_prefix = false;
     let mut exit = SessionExit::Disconnected;
 
     while running.load(Ordering::Relaxed) {
-        match stdin.read(&mut byte) {
+        match stdin.read(&mut buf) {
             Ok(0) => break,
-            Ok(_) => {
+            Ok(n) => {
                 // A key pressed after a disconnect just acknowledges the prompt.
                 if disconnected.load(Ordering::Relaxed) {
                     break;
                 }
-                let b = byte[0];
-                if pending_prefix {
-                    pending_prefix = false;
-                    match b {
-                        QUIT | b'X' => {
-                            exit = SessionExit::Quit;
-                            break;
-                        }
-                        // Ctrl-A twice sends a literal Ctrl-A.
-                        PREFIX => {
-                            if serial.write_all(&[PREFIX]).is_err() {
+
+                let mut out = Vec::with_capacity(n);
+                let mut quit = false;
+
+                for &b in &buf[..n] {
+                    if pending_prefix {
+                        pending_prefix = false;
+                        match b {
+                            QUIT | b'X' => {
+                                exit = SessionExit::Quit;
+                                quit = true;
                                 break;
                             }
-                        }
-                        // Any other key: pass the prefix through, then the key.
-                        other => {
-                            if serial.write_all(&[PREFIX, other]).is_err() {
-                                break;
+                            // Ctrl-A twice sends a literal Ctrl-A.
+                            PREFIX => out.push(PREFIX),
+                            // Any other key: pass the prefix through, then the key.
+                            other => {
+                                out.push(PREFIX);
+                                out.push(other);
                             }
                         }
+                    } else if b == PREFIX {
+                        pending_prefix = true;
+                    } else {
+                        out.push(b);
                     }
-                    let _ = serial.flush();
-                } else if b == PREFIX {
-                    pending_prefix = true;
-                } else {
-                    if serial.write_all(&byte).is_err() {
+                }
+
+                if !out.is_empty() {
+                    if serial.write_all(&out).is_err() {
                         break;
                     }
                     let _ = serial.flush();
+                }
+
+                if quit {
+                    break;
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
